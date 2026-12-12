@@ -119,5 +119,9 @@ Or run [`scripts/build_from_upstream.ps1`](scripts/build_from_upstream.ps1) (MSV
 
 ---
 
+## Upstream Contributions (`jesdga95/basalt`)
+- **[PR #2479](https://github.com/jesdga95/basalt/pull/2479)** — Bitwise-exact (`std::memcmp == 0`) vectorized UE4M3 scale decode & parallel `kabs_fp4` LUT in `src/kernels/cpu/nvfp4_avx2_rows.inc` (`-32.4%` T=1 / `-39.5%` T=2 gate/up kernel latency, 24/24 unit tests passing).
+- **[Issue #2435](https://github.com/jesdga95/basalt/issues/2435#issuecomment-7658187773)** — Empirical DFlash2 norm-calibration & acceptance-rate audit (`4.92 → 6.27 tok/win`, `+27.4%`).
+
 ## Roadmap & Releases
-See [`CHANGELOG.md`](CHANGELOG.md) for version history (`v0.7.3-opt.1` live; `v0.7.3-opt.2` incoming with **Ryzen 9 9900X + DDR5-6000 + PCIe 5.0 x16** full 5-run decode + prefill benchmarks).
+See [`CHANGELOG.md`](CHANGELOG.md) for version history (`v0.7.3-opt.1` live; `v0.7.3-opt.2` incoming with **Ryzen 9 9900X + DDR5-6000 + PCIe 5.0 x16** full 5-run decode + prefill benchmarks and official `basalt-bench --community` submission via [`benchmarks/run_9900x_community.ps1`](benchmarks/run_9900x_community.ps1)).
