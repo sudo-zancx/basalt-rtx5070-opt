@@ -1,0 +1,244 @@
+diff --git a/include/basalt/kernels/route_lossy.hpp b/include/basalt/kernels/route_lossy.hpp
+index a940e17..fe3d3de 100644
+--- a/include/basalt/kernels/route_lossy.hpp
++++ b/include/basalt/kernels/route_lossy.hpp
+@@ -29,7 +29,7 @@ struct ResidentTabs {
+ };
+ 
+ /// The most window entries (tokens x k) one route_tail_skip call takes.
+-constexpr int kRouteTailSkipMax = 128;
++constexpr int kRouteTailSkipMax = 256;
+ 
+ /// The rank (0-based) of entry i by router weight among its token's k entries: the heavier first, a tie to the lower slot.
+ ROUTE_LOSSY_HD inline int route_weight_rank(const float* w, int i, int k) {
+@@ -53,10 +53,11 @@ ROUTE_LOSSY_HD inline bool route_tail_drop(const int32_t* ids, const uint8_t* ta
+ }
+ 
+ /// --route-tail-skip: an entry whose expert no GPU holds and that every entry naming that expert ranks `rank` or lower by
+-/// router weight in its token (0-based, of k) gets id -1 and weight 0; the other weights are kept. n_entries <= 128;
+-/// rank outside 1..k-1 leaves the window as it is.
++/// router weight in its token (0-based, of k) gets id -1 and weight 0; when `max_drop_w > 0`, an entry is only marked
++/// prunable if its router weight is <= max_drop_w (preserving heavy off-GPU experts). When `renorm` is true, each token's
++/// surviving weights are softly rescaled (capped at 1.5x) to preserve FFN output norm. n_entries <= kRouteTailSkipMax.
+ /// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
+ void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
+-                     unsigned long long* counts, void* stream);
++                     unsigned long long* counts, void* stream, float max_drop_w = 0.0f, bool renorm = false);
+ 
+ }  // namespace basalt::kernels
+diff --git a/include/basalt/models/qwen4exp/kernels/dec_moe.hpp b/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
+index 8f03d31..796d5b2 100644
+--- a/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
++++ b/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
+@@ -21,7 +21,7 @@
+ namespace basalt::kernels {
+ 
+ constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
+-constexpr int kDmMixMaxT = 12;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
++constexpr int kDmMixMaxT = 16;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
+ constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
+ 
+ /// One ring (layer) as the route kernel publishes it to mapped memory.
+diff --git a/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp b/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp
+index d8d7e03..c4669e2 100644
+--- a/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp
++++ b/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp
+@@ -27,7 +27,7 @@ inline constexpr int kVerifyMaxT = 256;
+ inline constexpr int kResidentPlanEntries = 2048;
+ /// Rows of one window of a single sequence (a solo window, a batch window's segment, a commit's kept rows): the
+ /// kernels with per-row registers and the GDN window kernels take this many.
+-inline constexpr int kVerifySegMaxT = 8;
++inline constexpr int kVerifySegMaxT = 16;
+ /// The most sequences (slots) a verifier keeps state for: a batch window holds at most kVerifyMaxT of their rows, so a round of
+ /// more slots runs several windows (the rows of each are bitwise what they are alone).
+ inline constexpr int kMaxBatchSlots = 64;
+diff --git a/src/kernels/cuda/route_tail_skip.cu b/src/kernels/cuda/route_tail_skip.cu
+index 90ced8f..b3cd150 100644
+--- a/src/kernels/cuda/route_tail_skip.cu
++++ b/src/kernels/cuda/route_tail_skip.cu
+@@ -13,15 +13,22 @@ namespace {
+ // One block, one thread per window entry.
+ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
+                                                                            ResidentTabs held, int n, int k, int R,
+-                                                                           int n_expert, unsigned long long* counts) {
++                                                                           int n_expert, unsigned long long* counts,
++                                                                           float max_drop_w, int renorm) {
+     __shared__ int32_t s_ids[kRouteTailSkipMax];
+-    __shared__ uint8_t s_tail[kRouteTailSkipMax];   // the entry's weight rank in its token is R or lower
++    __shared__ uint8_t s_tail[kRouteTailSkipMax];   // prunable: weight rank >= R (and <= max_drop_w if adaptive)
++    __shared__ float s_w[kRouteTailSkipMax];
+     const int tid = threadIdx.x;
+     bool miss = false;
++    float wt = 0.0f;
+     if (tid < n) {
+         const int32_t e = ids[tid];
++        wt = w[tid];
+         s_ids[tid] = e;
+-        s_tail[tid] = route_weight_rank(w, tid, k) >= R;
++        s_w[tid] = wt;
++        const bool rank_ok = route_weight_rank(w, tid, k) >= R;
++        const bool weight_ok = max_drop_w <= 0.0f || wt <= max_drop_w;
++        s_tail[tid] = rank_ok && weight_ok;
+         miss = e >= 0 && e < n_expert && !held.held(e);
+     }
+     __syncthreads();
+@@ -30,6 +37,19 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
+     if (drop) {
+         ids[tid] = -1;
+         w[tid] = 0.0f;
++        s_w[tid] = 0.0f;
++    }
++    if (renorm && n_drop > 0) {
++        __syncthreads();
++        if (tid < n && !drop) {
++            const int base = tid - tid % k;
++            float kept = 0.0f;
++            for (int j = 0; j < k; ++j) kept += s_w[base + j];
++            if (kept > 0.25f && kept < 0.9999f) {
++                const float scale = fminf(1.0f / kept, 1.5f);
++                w[tid] = wt * scale;
++            }
++        }
+     }
+     if (counts != nullptr && tid == 0) {
+         atomicAdd(&counts[0], (unsigned long long) n);
+@@ -41,10 +61,11 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
+ }  // namespace
+ 
+ void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
+-                     unsigned long long* counts, void* stream) {
++                     unsigned long long* counts, void* stream, float max_drop_w, bool renorm) {
+     if (rank < 1 || rank >= k || n_entries < 1 || n_entries > kRouteTailSkipMax || k < 1) return;
+     route_tail_skip_kernel<<<1, kRouteTailSkipMax, 0, (cudaStream_t) stream>>>(ids, weights, held, n_entries, k, rank,
+-                                                                               n_expert, counts);
++                                                                               n_expert, counts, max_drop_w,
++                                                                               renorm ? 1 : 0);
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) {
+         basalt::log::error("basalt", "route_tail_skip: %s", cudaGetErrorString(e));
+diff --git a/src/models/qwen4exp/cli/options.cpp b/src/models/qwen4exp/cli/options.cpp
+index 2deec90..2bdb605 100644
+--- a/src/models/qwen4exp/cli/options.cpp
++++ b/src/models/qwen4exp/cli/options.cpp
+@@ -7,6 +7,7 @@
+ #include "basalt/kernels/sampler.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/models/qwen4exp/options.hpp"
++#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -159,7 +160,7 @@ bool normalize_speculation_options(Options& o) {
+     // --suffix-draft 0 turns it off.
+     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+         o.mtp_max_t = o.spec;
+-        o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT
++        o.spec = std::min(o.spec + 2, basalt::kernels::kVerifySegMaxT);
+     }
+     return no_spec;
+ }
+diff --git a/src/models/qwen4exp/decode/verify/record_head.cpp b/src/models/qwen4exp/decode/verify/record_head.cpp
+index 183eb6a..17a0f5f 100644
+--- a/src/models/qwen4exp/decode/verify/record_head.cpp
++++ b/src/models/qwen4exp/decode/verify/record_head.cpp
+@@ -146,7 +146,7 @@ bool Verifier::WindowRecorder::head() {
+                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
+                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
+                 // split too every row is scored here on CUDA0
+-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)
++                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= 8)   // (a wider window: every row exact, the plain head)
+                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
+                                v_.head_keep_d_, v_.vhead_scratch_, cs);
+                 else if (v_.head_->planes())
+diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
+index a00702e..38fc29f 100644
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -298,9 +298,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+     // the ring on its own stream, forked after the router, joined where the side branch is
+     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
+     ring_fork = pk_ring;
+-    // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
++    // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share (hc_fused single-tile pub_ctr requires n <= 8)
+     glue_on = false;
+-    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= kVerifySegMaxT) {   // (the read's published counts are one tile's)
++    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= 8) {   // (the read's published counts are one tile's)
+         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+         glue_on = v_.dm_->vram < 0 && v_.tile_type(l) == 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
+         if (!glue_on && f.gu_act != basalt::kernels::cpu::kNativeActF32)   // float-row layers have no glue by design
+@@ -402,9 +402,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+             if (v_.route_prior_ > 0.0f && NE == 512 && K == 10)   // the selection again, biased toward the held experts
+                 route_prior_top10(v_.logits_, held, v_.route_prior_, v_.ids_, v_.w_, n, v_.dm_->route_counts, cs);
+         } catch (const std::exception& e) { err = "verify route-prior: " + std::string(e.what()); return false; }
+-        if (v_.route_tail_skip_ > 0)   // then drop the tail experts no GPU holds
++        if (v_.route_tail_skip_ > 0) {   // then drop the tail experts no GPU holds (optional adaptive weight gate + renorm)
++            const float max_drop_w = (float) basalt::core::exp_flag("prune_max_w", 0.0);
++            const bool renorm = basalt::core::exp_flag("prune_renorm", 0.0) != 0.0;
+             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
+-                            v_.dm_->route_counts, cs);
++                            v_.dm_->route_counts, cs, max_drop_w, renorm);
++        }
+     }
+     if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
+         DmRouteArgs ra;
+diff --git a/src/models/qwen4exp/kernels/verify_kernels.cu b/src/models/qwen4exp/kernels/verify_kernels.cu
+index 3092b32..d758651 100644
+--- a/src/models/qwen4exp/kernels/verify_kernels.cu
++++ b/src/models/qwen4exp/kernels/verify_kernels.cu
+@@ -1112,6 +1112,8 @@ bool gdn_commit_lazy_none(CommitCtl* ctl) {
+ }
+ 
+ 
++static constexpr int kAbTileMaxT = 8;
++
+ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                               float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
+@@ -1123,19 +1125,19 @@ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uin
+             launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+         else
+-            launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifySegMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
++            launch_pdl(gdn_ab_multi_unrolled_kernel<kAbTileMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+     } else if (n_tok <= 4) {
+         launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                    x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+     } else {
+-        launch_pdl(gdn_ab_multi_kernel<kVerifySegMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
++        launch_pdl(gdn_ab_multi_kernel<kAbTileMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                    x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+     }
+     check("gdn_ab_multi");
+ }
+ 
+-// A window of more rows than a segment takes runs in tiles of kVerifySegMaxT rows (each row's dots are its own, so a
++// A window of more rows than a tile takes runs in tiles of kAbTileMaxT rows (each row's dots are its own, so a
+ // row's bits do not depend on the tile).
+ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+@@ -1143,9 +1145,9 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
+         basalt::log::error("basalt", "gdn_ab_multi: invalid arguments");
+         std::exit(1);
+     }
+-    for (int t0 = 0; t0 < n_tok; t0 += kVerifySegMaxT)
++    for (int t0 = 0; t0 < n_tok; t0 += kAbTileMaxT)
+         gdn_ab_multi_tile(x + (size_t) t0 * n_embd, w_alpha, w_beta, dt, ssm_a, gate + (size_t) t0 * h_v,
+-                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(kVerifySegMaxT, n_tok - t0), stream);
++                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(kAbTileMaxT, n_tok - t0), stream);
+ }
+ 
+ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+diff --git a/src/models/qwen4exp/serve/runtime_figures.hpp b/src/models/qwen4exp/serve/runtime_figures.hpp
+index eadfa8e..d007412 100644
+--- a/src/models/qwen4exp/serve/runtime_figures.hpp
++++ b/src/models/qwen4exp/serve/runtime_figures.hpp
+@@ -32,7 +32,7 @@ inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
+ /// The reserve (MiB) that the pipelined batch's second chain takes beyond the model's spare, on the first card.
+ inline constexpr int kPipeReserveMib = 280;
+ /// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's).
+-inline constexpr uint64_t kSoloGraphBytes = 48ull << 20;
++inline constexpr uint64_t kSoloGraphBytes = 80ull << 20;
+ /// The device memory the draft layer's graphs take (MtpDrafter::prewarm: each draft-head tier's, every window width).
+ inline constexpr uint64_t kDraftGraphBytes = 56ull << 20;
+ /// The device memory the CUDA runtime itself takes while the windows are set up: their streams and events, the kernel

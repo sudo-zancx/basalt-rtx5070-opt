@@ -1,0 +1,44 @@
+name: Verify Patches & Configs
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate JSON configs and benchmark results
+        run: |
+          python3 - <<'EOF'
+          import glob, json, sys
+          files = glob.glob("configs/*.json") + glob.glob("benchmarks/results/*.json")
+          assert files, "No JSON files found"
+          for p in sorted(files):
+              with open(p, encoding="utf-8") as f:
+                  json.load(f)
+              print(f"OK JSON: {p}")
+          EOF
+
+      - name: Verify no hardcoded local drive paths or user PII
+        run: |
+          if grep -rnE "[A-Z]:[/\\\\](Users|qwen4-lab)" configs/ scripts/ benchmarks/ patches/ README.md; then
+            echo "ERROR: Found hardcoded local path!"
+            exit 1
+          fi
+          echo "OK: Zero hardcoded local paths found."
+
+      - name: Verify patches apply cleanly to upstream jesdga95/basalt@071a771
+        run: |
+          git clone --filter=blob:none https://github.com/jesdga95/basalt.git upstream-basalt
+          cd upstream-basalt
+          git checkout 071a771
+          git apply --check ../patches/0001-zen3-avx2-nvfp4-fused-v4.patch
+          git apply --check ../patches/0002-extended-t16-verify-and-adaptive-pruning.patch
+          git apply --check ../patches/combined-release.patch
+          echo "OK: All patches apply cleanly to upstream commit 071a771."

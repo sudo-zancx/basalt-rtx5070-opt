@@ -1,0 +1,332 @@
+diff --git a/src/kernels/cpu/nvfp4_avx2_rows.inc b/src/kernels/cpu/nvfp4_avx2_rows.inc
+index 8db55cf..0c2ec35 100644
+--- a/src/kernels/cpu/nvfp4_avx2_rows.inc
++++ b/src/kernels/cpu/nvfp4_avx2_rows.inc
+@@ -34,6 +34,32 @@ constexpr int kMaxT = 8;
+ // Signed byte dots need no separate sign and magnitude vectors: share a third token's activations across gate/up.
+ constexpr int kFusedGuTokens = BASALT_NVFP4_VNNI_INT8 ? 3 : 2;
+ 
++#if !BASALT_NVFP4_VNNI_INT8 && !BASALT_NVFP4_VNNI
++static constexpr int8_t kabs_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
++
++// Bit-exact branchless SIMD UE4M3 -> FP32 decode for all 4 sub-block scales (0 mismatches across 0..127).
++static inline __m128 decode_ue4m3_x4_simd(const uint8_t d[4]) {
++    uint32_t raw;
++    std::memcpy(&raw, d, 4);
++    const __m128i v = _mm_and_si128(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) raw)), _mm_set1_epi32(0x7F));
++    const __m128i norm_i = _mm_add_epi32(_mm_slli_epi32(v, 20), _mm_set1_epi32(119 << 23));
++    const __m128 sub = _mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(1.0f / 1024.0f));
++    const __m128 is_sub = _mm_castsi128_ps(_mm_cmplt_epi32(v, _mm_set1_epi32(8)));
++    const __m128 is_nan = _mm_castsi128_ps(_mm_cmpeq_epi32(v, _mm_set1_epi32(0x7F)));
++    return _mm_andnot_ps(is_nan, _mm_blendv_ps(_mm_castsi128_ps(norm_i), sub, is_sub));
++}
++
++struct alignas(32) TokPair {
++    __m256i ya0, yb0, ya1, yb1;
++    __m256 dp;
++};
++
++TokPair* pair_buf() {
++    alignas(32) static thread_local TokPair buf[(kMaxT / 2) * kMaxN / 64];
++    return buf;
++}
++#endif
++
+ // Pre-unpacked Q8_0 activation pair for one NVFP4 block (64 weights = 2 Q8_0 blocks): sub-blocks (0, 2) in ya,
+ // sub-blocks (1, 3) in yb, and Q8_0 scales (d0 on lanes 0..3, d1 on lanes 4..7) in d.
+ struct alignas(32) TokBlk {
+@@ -142,12 +168,222 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
+         for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
+ }
+ 
++#if !BASALT_NVFP4_VNNI_INT8 && !BASALT_NVFP4_VNNI
++template <int NT>
++inline void prep_pairs(const block_q8_0* const* y, int nb, TokPair* tp) {
++    constexpr int NP = (NT + 1) / 2;
++    for (int ib = 0; ib < nb; ++ib) {
++        for (int p = 0; p < NP; ++p) {
++            const int t0 = 2 * p;
++            const int t1 = (t0 + 1 < NT) ? t0 + 1 : t0;
++            const __m256i y0a = _mm256_loadu_si256((const __m256i*) y[t0][2 * ib].qs);
++            const __m256i y0b = _mm256_loadu_si256((const __m256i*) y[t0][2 * ib + 1].qs);
++            const __m256i y1a = _mm256_loadu_si256((const __m256i*) y[t1][2 * ib].qs);
++            const __m256i y1b = _mm256_loadu_si256((const __m256i*) y[t1][2 * ib + 1].qs);
++            TokPair& dst = tp[(size_t) ib * NP + p];
++            dst.ya0 = _mm256_permute2x128_si256(y0a, y0b, 0x20);
++            dst.yb0 = _mm256_permute2x128_si256(y0a, y0b, 0x31);
++            dst.ya1 = _mm256_permute2x128_si256(y1a, y1b, 0x20);
++            dst.yb1 = _mm256_permute2x128_si256(y1a, y1b, 0x31);
++            const float a0 = h2f(y[t0][2 * ib].d), b0 = h2f(y[t0][2 * ib + 1].d);
++            const float a1 = h2f(y[t1][2 * ib].d), b1 = h2f(y[t1][2 * ib + 1].d);
++            dst.dp = _mm256_setr_ps(a0, a0, a1, a1, b0, b0, b1, b1);
++        }
++    }
++}
++
++// Fused 2-row x 1-token packed exact integer sub-block reduction (1 YMM accumulator, shared activation loads).
++inline void rows2_dot_pack1(const block_nvfp4* w0, const block_nvfp4* w1, int nb, const TokBlk* tb,
++                            float* r0, float* r1) {
++    const __m256i values   = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_fp4));
++    const __m256i abs_vals = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kabs_fp4));
++    const __m256i m4b      = _mm256_set1_epi8(0x0f);
++    const __m256i ones     = _mm256_set1_epi16(1);
++    __m256 acc = _mm256_setzero_ps();
++    for (int ib = 0; ib < nb; ++ib) {
++        if (ib + 4 < nb) {
++            _mm_prefetch((const char*) (w0 + ib + 4), _MM_HINT_T0);
++            _mm_prefetch((const char*) (w1 + ib + 4), _MM_HINT_T0);
++        }
++        const __m256i ya = tb[ib].ya;
++        const __m256i yb = tb[ib].yb;
++        const __m256 d   = tb[ib].d;
++
++        const block_nvfp4* x0 = w0 + ib;
++        const __m256i q0  = _mm256_loadu_si256((const __m256i*) x0->qs);
++        const __m256i lo0 = _mm256_and_si256(q0, m4b);
++        const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(q0, 4), m4b);
++        const __m256i ia0 = _mm256_unpacklo_epi64(lo0, hi0);
++        const __m256i ib0 = _mm256_unpackhi_epi64(lo0, hi0);
++        const __m256i pa0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(abs_vals, ia0), _mm256_sign_epi8(ya, _mm256_shuffle_epi8(values, ia0))), ones);
++        const __m256i pb0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(abs_vals, ib0), _mm256_sign_epi8(yb, _mm256_shuffle_epi8(values, ib0))), ones);
++        const __m256i p0  = _mm256_add_epi32(_mm256_unpacklo_epi32(pa0, pb0), _mm256_unpackhi_epi32(pa0, pb0));
++
++        const block_nvfp4* x1 = w1 + ib;
++        const __m256i q1  = _mm256_loadu_si256((const __m256i*) x1->qs);
++        const __m256i lo1 = _mm256_and_si256(q1, m4b);
++        const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(q1, 4), m4b);
++        const __m256i ia1 = _mm256_unpacklo_epi64(lo1, hi1);
++        const __m256i ib1 = _mm256_unpackhi_epi64(lo1, hi1);
++        const __m256i pa1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(abs_vals, ia1), _mm256_sign_epi8(ya, _mm256_shuffle_epi8(values, ia1))), ones);
++        const __m256i pb1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(abs_vals, ib1), _mm256_sign_epi8(yb, _mm256_shuffle_epi8(values, ib1))), ones);
++        const __m256i p1  = _mm256_add_epi32(_mm256_unpacklo_epi32(pa1, pb1), _mm256_unpackhi_epi32(pa1, pb1));
++
++        const __m256i sums = _mm256_add_epi32(_mm256_unpacklo_epi64(p0, p1), _mm256_unpackhi_epi64(p0, p1));
++        const __m128 sc0   = decode_ue4m3_x4_simd(x0->d);
++        const __m128 sc1   = decode_ue4m3_x4_simd(x1->d);
++        const __m256 sc    = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_movelh_ps(sc0, sc1)), _mm_movehl_ps(sc1, sc0), 1);
++        acc = _mm256_fmadd_ps(_mm256_mul_ps(d, sc), _mm256_cvtepi32_ps(sums), acc);
++    }
++    const __m128 v = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
++    alignas(16) float f[4];
++    _mm_store_ps(f, v);
++    *r0 = f[0] + f[1];
++    *r1 = f[2] + f[3];
++}
++
++// Fused 2-row x 2-token packed exact integer sub-block reduction (2 YMM accumulators, shared activation pair).
++inline void rows2_dot_pack2(const block_nvfp4* w0, const block_nvfp4* w1, int nb, const TokPair* tp,
++                            float* r0, float* r1) {
++    const __m256i values   = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_fp4));
++    const __m256i abs_vals = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kabs_fp4));
++    const __m256i m4b      = _mm256_set1_epi8(0x0f);
++    const __m256i ones     = _mm256_set1_epi16(1);
++    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
++    for (int ib = 0; ib < nb; ++ib) {
++        if (ib + 4 < nb) {
++            _mm_prefetch((const char*) (w0 + ib + 4), _MM_HINT_T0);
++            _mm_prefetch((const char*) (w1 + ib + 4), _MM_HINT_T0);
++        }
++        const TokPair& pr = tp[ib];
++        const __m256i ya0 = pr.ya0, yb0 = pr.yb0, ya1 = pr.ya1, yb1 = pr.yb1;
++        const __m256 dp   = pr.dp;
++        auto step = [&](const block_nvfp4* x, __m256& acc) {
++            const __m256i q   = _mm256_loadu_si256((const __m256i*) x->qs);
++            const __m256i lo  = _mm256_and_si256(q, m4b);
++            const __m256i hi  = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
++            const __m256i ia  = _mm256_unpacklo_epi64(lo, hi);
++            const __m256i ib_ = _mm256_unpackhi_epi64(lo, hi);
++            const __m256i wa  = _mm256_shuffle_epi8(values, ia);
++            const __m256i aa  = _mm256_shuffle_epi8(abs_vals, ia);
++            const __m256i wb  = _mm256_shuffle_epi8(values, ib_);
++            const __m256i ab  = _mm256_shuffle_epi8(abs_vals, ib_);
++            const __m256i pa0 = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(ya0, wa)), ones);
++            const __m256i pb0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(yb0, wb)), ones);
++            const __m256i pa1 = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(ya1, wa)), ones);
++            const __m256i pb1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(yb1, wb)), ones);
++            const __m256i t0p = _mm256_add_epi32(_mm256_unpacklo_epi32(pa0, pb0), _mm256_unpackhi_epi32(pa0, pb0));
++            const __m256i t1p = _mm256_add_epi32(_mm256_unpacklo_epi32(pa1, pb1), _mm256_unpackhi_epi32(pa1, pb1));
++            const __m256i sums = _mm256_add_epi32(_mm256_unpacklo_epi64(t0p, t1p), _mm256_unpackhi_epi64(t0p, t1p));
++            const __m128 sc   = decode_ue4m3_x4_simd(x->d);
++            const __m256 sc_w = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_movelh_ps(sc, sc)), _mm_movehl_ps(sc, sc), 1);
++            acc = _mm256_fmadd_ps(_mm256_mul_ps(dp, sc_w), _mm256_cvtepi32_ps(sums), acc);
++        };
++        step(w0 + ib, acc0);
++        step(w1 + ib, acc1);
++    }
++    auto fin = [](__m256 a, float* r) {
++        const __m128 v = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
++        alignas(16) float f[4];
++        _mm_store_ps(f, v);
++        r[0] = f[0] + f[1];
++        r[1] = f[2] + f[3];
++    };
++    fin(acc0, r0);
++    fin(acc1, r1);
++}
++
++// 1-row x NT-token (NT=3..8) packed exact integer sub-block reduction (zero YMM spills, 4x fewer FP uops).
++template <int NT>
++inline void row_dot_pack2(const block_nvfp4* w, int nb, const TokPair* tp, float* res) {
++    constexpr int NP = (NT + 1) / 2;
++    const __m256i values   = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_fp4));
++    const __m256i abs_vals = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kabs_fp4));
++    const __m256i m4b      = _mm256_set1_epi8(0x0f);
++    const __m256i ones     = _mm256_set1_epi16(1);
++
++    __m256 acc[NP];
++    for (int p = 0; p < NP; ++p) acc[p] = _mm256_setzero_ps();
++
++    for (int ib = 0; ib < nb; ++ib) {
++        const block_nvfp4* x = w + ib;
++        if (ib + 4 < nb) _mm_prefetch((const char*) (x + 4), _MM_HINT_T0);
++        const __m256i q     = _mm256_loadu_si256((const __m256i*) x->qs);
++        const __m256i lo    = _mm256_and_si256(q, m4b);
++        const __m256i hi    = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
++        const __m256i idx_a = _mm256_unpacklo_epi64(lo, hi);
++        const __m256i idx_b = _mm256_unpackhi_epi64(lo, hi);
++        const __m256i wa    = _mm256_shuffle_epi8(values, idx_a);
++        const __m256i aa    = _mm256_shuffle_epi8(abs_vals, idx_a);
++        const __m256i wb    = _mm256_shuffle_epi8(values, idx_b);
++        const __m256i ab    = _mm256_shuffle_epi8(abs_vals, idx_b);
++
++        const __m128 sc   = decode_ue4m3_x4_simd(x->d);
++        const __m256 sc_w = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_movelh_ps(sc, sc)), _mm_movehl_ps(sc, sc), 1);
++
++        const TokPair* pr = tp + (size_t) ib * NP;
++        for (int p = 0; p < NP; ++p) {
++            const __m256i pa0 = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(pr[p].ya0, wa)), ones);
++            const __m256i pb0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(pr[p].yb0, wb)), ones);
++            const __m256i pa1 = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(pr[p].ya1, wa)), ones);
++            const __m256i pb1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(pr[p].yb1, wb)), ones);
++
++            const __m256i t0_pair = _mm256_add_epi32(_mm256_unpacklo_epi32(pa0, pb0), _mm256_unpackhi_epi32(pa0, pb0));
++            const __m256i t1_pair = _mm256_add_epi32(_mm256_unpacklo_epi32(pa1, pb1), _mm256_unpackhi_epi32(pa1, pb1));
++            const __m256i sums    = _mm256_add_epi32(_mm256_unpacklo_epi64(t0_pair, t1_pair), _mm256_unpackhi_epi64(t0_pair, t1_pair));
++            acc[p] = _mm256_fmadd_ps(_mm256_mul_ps(pr[p].dp, sc_w), _mm256_cvtepi32_ps(sums), acc[p]);
++        }
++    }
++    for (int p = 0; p < NP; ++p) {
++        const __m128 v = _mm_add_ps(_mm256_castps256_ps128(acc[p]), _mm256_extractf128_ps(acc[p], 1));
++        alignas(16) float f[4];
++        _mm_store_ps(f, v);
++        res[2 * p] = f[0] + f[1];
++        if (2 * p + 1 < NT) res[2 * p + 1] = f[2] + f[3];
++    }
++}
++#endif
++
+ template <int NT>
+ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, const SwiGlu& glu,
+              const void* const* act, float* const* ff, int r0, int r1) {
+     const block_q8_0* y[NT];
+     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
+     const int nb = n / QK_NVFP4;
++#if !BASALT_NVFP4_VNNI_INT8 && !BASALT_NVFP4_VNNI
++    if constexpr (NT == 1) {
++        TokBlk* tb = tok_buf();
++        prep_tokens<1>(y, nb, tb);
++        for (int r = r0; r < r1; ++r) {
++            float g, u;
++            rows2_dot_pack1((const block_nvfp4*) (blob + (size_t) r * gu_row),
++                            (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row), nb, tb, &g, &u);
++            ff[0][r] = swiglu(glu, g * sg, u * su);
++        }
++        return;
++    } else if constexpr (NT == 2) {
++        TokPair* tp = pair_buf();
++        prep_pairs<2>(y, nb, tp);
++        float rg[2], ru[2];
++        for (int r = r0; r < r1; ++r) {
++            rows2_dot_pack2((const block_nvfp4*) (blob + (size_t) r * gu_row),
++                            (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row), nb, tp, rg, ru);
++            ff[0][r] = swiglu(glu, rg[0] * sg, ru[0] * su);
++            ff[1][r] = swiglu(glu, rg[1] * sg, ru[1] * su);
++        }
++        return;
++    } else {
++        TokPair* tp = pair_buf();
++        prep_pairs<NT>(y, nb, tp);
++        float rg[kMaxT], ru[kMaxT];
++        for (int r = r0; r < r1; ++r) {
++            row_dot_pack2<NT>((const block_nvfp4*) (blob + (size_t) r * gu_row), nb, tp, rg);
++            row_dot_pack2<NT>((const block_nvfp4*) (blob + up_off + (size_t) r * gu_row), nb, tp, ru);
++            for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, rg[t] * sg, ru[t] * su);
++        }
++        return;
++    }
++#else
+     TokBlk* tb = tok_buf();
+     prep_tokens<NT>(y, nb, tb);
+     float res[2][kMaxT];
+@@ -164,6 +400,7 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
+             ff[t][r] = swiglu(glu, res[0][t] * sg, res[1][t] * su);
+         }
+     }
++#endif
+ }
+ 
+ template <int NT>
+@@ -172,6 +409,55 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
+     const block_q8_0* y[NT];
+     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
+     const int nb = n / QK_NVFP4;
++#if !BASALT_NVFP4_VNNI_INT8 && !BASALT_NVFP4_VNNI
++    int r = r0;
++    if constexpr (NT == 1) {
++        TokBlk* tb = tok_buf();
++        prep_tokens<1>(y, nb, tb);
++        for (; r + 2 <= r1; r += 2) {
++            float v0, v1;
++            rows2_dot_pack1((const block_nvfp4*) (w0 + (size_t) r * row_bytes),
++                            (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes), nb, tb, &v0, &v1);
++            out[0][r]     = v0 * sd;
++            out[0][r + 1] = v1 * sd;
++        }
++        for (; r < r1; ++r) {
++            const block_nvfp4* w[1] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes)};
++            float res[1][kMaxT];
++            rows_dot<1, 1>(w, nb, tb, res);
++            out[0][r] = res[0][0] * sd;
++        }
++        return;
++    } else if constexpr (NT == 2) {
++        TokPair* tp = pair_buf();
++        prep_pairs<2>(y, nb, tp);
++        float v0[2], v1[2];
++        for (; r + 2 <= r1; r += 2) {
++            rows2_dot_pack2((const block_nvfp4*) (w0 + (size_t) r * row_bytes),
++                            (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes), nb, tp, v0, v1);
++            out[0][r]     = v0[0] * sd;
++            out[1][r]     = v0[1] * sd;
++            out[0][r + 1] = v1[0] * sd;
++            out[1][r + 1] = v1[1] * sd;
++        }
++        for (; r < r1; ++r) {
++            float rd[kMaxT];
++            row_dot_pack2<2>((const block_nvfp4*) (w0 + (size_t) r * row_bytes), nb, tp, rd);
++            out[0][r] = rd[0] * sd;
++            out[1][r] = rd[1] * sd;
++        }
++        return;
++    } else {
++        TokPair* tp = pair_buf();
++        prep_pairs<NT>(y, nb, tp);
++        float rd[kMaxT];
++        for (; r < r1; ++r) {
++            row_dot_pack2<NT>((const block_nvfp4*) (w0 + (size_t) r * row_bytes), nb, tp, rd);
++            for (int t = 0; t < NT; ++t) out[t][r] = rd[t] * sd;
++        }
++        return;
++    }
++#else
+     TokBlk* tb = tok_buf();
+     prep_tokens<NT>(y, nb, tb);
+     float res[2][kMaxT];
+@@ -192,6 +478,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
+         rows_dot<1, NT>(w, nb, tb, res);
+         for (int t = 0; t < NT; ++t) out[t][r] = res[0][t] * sd;
+     }
++#endif
+ }
+ 
+ }  // namespace

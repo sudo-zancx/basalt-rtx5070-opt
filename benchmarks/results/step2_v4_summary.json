@@ -1,0 +1,62 @@
+{
+  "orig_default": {
+    "tg conv": {
+      "tps": 74.63,
+      "sd": 6.13,
+      "acc": 67.4
+    },
+    "tg struct": {
+      "tps": 187.28,
+      "sd": 6.79,
+      "acc": 74.3
+    },
+    "tg prose": {
+      "tps": 73.98,
+      "sd": 6.3,
+      "acc": 57.5
+    },
+    "dm_wait_mean": 14.62,
+    "swaps_gib": 338.5,
+    "ms_win_mean": 30.61
+  },
+  "orig_swap": {
+    "tg conv": {
+      "tps": 104.5,
+      "sd": 12.81,
+      "acc": 68.9
+    },
+    "tg struct": {
+      "tps": 194.99,
+      "sd": 34.36,
+      "acc": 76.2
+    },
+    "tg prose": {
+      "tps": 80.28,
+      "sd": 12.93,
+      "acc": 59.4
+    },
+    "dm_wait_mean": 13.22,
+    "swaps_gib": 202.4,
+    "ms_win_mean": 27.37
+  },
+  "v4_swap": {
+    "tg conv": {
+      "tps": 112.81,
+      "sd": 7.54,
+      "acc": 67.6
+    },
+    "tg struct": {
+      "tps": 248.99,
+      "sd": 14.65,
+      "acc": 83.4
+    },
+    "tg prose": {
+      "tps": 92.41,
+      "sd": 4.78,
+      "acc": 58.7
+    },
+    "dm_wait_mean": 11.06,
+    "swaps_gib": 189.0,
+    "ms_win_mean": 23.62
+  }
+}

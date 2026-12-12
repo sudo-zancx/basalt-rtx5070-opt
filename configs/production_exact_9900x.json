@@ -1,0 +1,43 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "./models/Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "qwen4-hq",
+      "gpu": "0",
+      "kv": "nvfp4",
+      "max-context": 262144,
+      "max-running": 2,
+      "drafter": "dflash2",
+      "spec": 16,
+      "suffix-draft": 3,
+      "ple-io": "direct",
+      "ple-row-cache": 262144,
+      "vision": "dynamic",
+      "resident-experts": true,
+      "resident-budget-gib": 14.0,
+      "checkpoint-pool-mib": 512,
+      "vram-reserve-mib": 700,
+      "ram-reserve-mib": 512,
+      "pool-workers": 10,
+      "adapt-every": 4,
+      "adapt-swaps": 16,
+      "adapt-decay": 0.92,
+      "reasoning-effort": "medium",
+      "prompt-cache": 6,
+      "prompt-cache-root": 2048,
+      "conversation-cache-disk-mib": 8192,
+      "conversation-cache-dir": "./cache/hq",
+      "expert-profile": "./models/profiles/coding_struct.prof",
+      "expert-profile-save": "./models/rtx5070_nvfp4_learned.prof",
+      "expert-profile-save-every": 10,
+      "idle-unload": 900,
+      "fit-max-tokens": true
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8089,
+    "open": false
+  }
+}

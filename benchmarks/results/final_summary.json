@@ -1,0 +1,92 @@
+{
+  "upstream_v073_default": {
+    "lossy": false,
+    "summary": [
+      {
+        "test": "tg conv",
+        "tok_s_mean": 92.1983,
+        "tok_s_stddev": 6.18868,
+        "accept_pct_mean": 69.7072,
+        "draft_len_mean": 3.18171
+      },
+      {
+        "test": "tg struct",
+        "tok_s_mean": 222.126,
+        "tok_s_stddev": 16.4012,
+        "accept_pct_mean": 83.2419,
+        "draft_len_mean": 5.79141
+      },
+      {
+        "test": "tg prose",
+        "tok_s_mean": 81.8139,
+        "tok_s_stddev": 4.27706,
+        "accept_pct_mean": 59.5019,
+        "draft_len_mean": 1.56137
+      }
+    ],
+    "dm_wait_mean_ms": 12.97,
+    "swaps_total_gib": 537.1,
+    "max_avg_t": 7.77,
+    "drop_info": "0.0%"
+  },
+  "release_exact_prod": {
+    "lossy": false,
+    "summary": [
+      {
+        "test": "tg conv",
+        "tok_s_mean": 125.204,
+        "tok_s_stddev": 8.31411,
+        "accept_pct_mean": 67.7303,
+        "draft_len_mean": 3.12585
+      },
+      {
+        "test": "tg struct",
+        "tok_s_mean": 241.421,
+        "tok_s_stddev": 9.53672,
+        "accept_pct_mean": 74.776,
+        "draft_len_mean": 5.76441
+      },
+      {
+        "test": "tg prose",
+        "tok_s_mean": 99.6109,
+        "tok_s_stddev": 1.9345,
+        "accept_pct_mean": 58.6986,
+        "draft_len_mean": 1.59687
+      }
+    ],
+    "dm_wait_mean_ms": 9.45,
+    "swaps_total_gib": 348.3,
+    "max_avg_t": 8.3,
+    "drop_info": "0.0%"
+  },
+  "release_maxspeed_exp": {
+    "lossy": true,
+    "summary": [
+      {
+        "test": "tg conv",
+        "tok_s_mean": 219.91,
+        "tok_s_stddev": 34.2002,
+        "accept_pct_mean": 67.4321,
+        "draft_len_mean": 3.15432
+      },
+      {
+        "test": "tg struct",
+        "tok_s_mean": 382.26,
+        "tok_s_stddev": 29.8438,
+        "accept_pct_mean": 74.8018,
+        "draft_len_mean": 6.0862
+      },
+      {
+        "test": "tg prose",
+        "tok_s_mean": 151.537,
+        "tok_s_stddev": 2.73343,
+        "accept_pct_mean": 57.8744,
+        "draft_len_mean": 1.58913
+      }
+    ],
+    "dm_wait_mean_ms": 1.65,
+    "swaps_total_gib": 128.4,
+    "max_avg_t": 8.81,
+    "drop_info": "14.3% all (89.0% miss)"
+  }
+}

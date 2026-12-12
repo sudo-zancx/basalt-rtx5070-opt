@@ -1,0 +1,31 @@
+name: Hardware Benchmark Report
+description: Submit a reproducible benchmark run on your GPU/CPU hardware
+title: "[Bench] <GPU> + <CPU> — <Profile>"
+labels: ["benchmark"]
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware Spec
+      description: GPU (VRAM + power limit), CPU (cores + AVX2/AVX-512), RAM (capacity + speed), PCIe link gen/width, OS
+      placeholder: "RTX 5070 12GB (250W) + Ryzen 9 9900X + 64GB DDR5-6000 + PCIe 5.0 x16, Windows 11"
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Profile Track
+      options:
+        - "Track A — Exact Production (0% dropped)"
+        - "Track B — Experimental Max-Speed (skip-2 + prune_renorm=1)"
+        - "Both Track A & Track B"
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: 5-Run Measured Results
+      description: Paste output of `parse_benchmarks.py` or `final_summary.json`
+      render: markdown
+    validations:
+      required: true

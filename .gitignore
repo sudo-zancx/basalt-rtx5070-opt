@@ -1,0 +1,13 @@
+*.basalt
+*.prof
+*.exe
+*.dll
+*.pdb
+*.obj
+*.log
+*.err
+.venv/
+__pycache__/
+dist/
+build/
+cache/
