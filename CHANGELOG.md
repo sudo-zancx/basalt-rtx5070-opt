@@ -3,6 +3,19 @@
 All notable changes to `basalt-rtx5070-opt` are documented here.  
 Versioning tracks upstream [`jesdga95/basalt`](https://github.com/jesdga95/basalt): `v<upstream>-opt.<release>`.
 
+## [v0.7.3-opt.2] (2026-12-13)
+
+### Added
+- **Zen 5 / AVX-512 NVFP4 Kernel Patch (`0003-zen5-avx512-nvfp4-tokblk-simd.patch`, upstream PR #2507):**
+  - Pre-packs 64B-aligned `TokBlk` (`a` + `d`) per block so inner rows stream with aligned 512-bit L1 loads instead of unaligned 256-bit splits.
+  - Direct `kabs_fp4` magnitude LUT + hoisted negative-weight mask (`_mm512_cmpgt_epu8_mask(codes, 8)`), freeing 2 ZMM registers and removing `NT` repeated `vpmovb2m` calls.
+  - Adaptive branchless SIMD UE4M3 scale decode at `NT >= 2` (keeping `kLut` at `T=1`).
+  - Verified **`46/46` `nvfp4_cpu_rows_test` (`std::memcmp == 0`)** and **`-8.92%` (`T=1`) to `-12.09%` (`T=8`)** across all 8/8 shapes on Ryzen 9 9900X (6-leg ABBAAB).
+- **Verified Ryzen 9 9900X + DDR5-6000 + PCIe 5.0 Benchmarks:**
+  - Official `basalt-bench --community` submission (PR #2508): **`369.0 tok/s` overall decode** (`210.8` conv / `526.6` struct / `179.8` prose), `6,695` 16K prefill, `9,312` 64K prefill, `61.7 GB/s` RAM, `57.9 GB/s` PCIe 5.0 H2D.
+  - 3-run 2x262K dual-stream Zen 5 suite (`opt2_9900x_summary.json`): up to **`272.5 tok/s` conv** / **`426.3 tok/s` struct** / **`183.2 tok/s` prose** (`0.63 ms` CPU wait) on Max-Speed.
+- **PCIe 5.0 Fast-Adapt Profile (`configs/production_exact_9900x.json`):** Updated to `--adapt-every 1 --adapt-swaps 24 --adapt-decay 0.85` after empirically confirming PCIe 5.0 (`57.9 GB/s`) rewards fast cache adaptation whereas PCIe 3.0 (`11.5 GB/s`) rewards swap de-thrashing.
+
 ## [v0.7.3-opt.1] (2026-12-12)
 
 ### Added

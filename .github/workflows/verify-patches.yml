@@ -40,5 +40,6 @@ jobs:
           git checkout 071a771
           git apply --check ../patches/0001-zen3-avx2-nvfp4-fused-v4.patch
           git apply --check ../patches/0002-extended-t16-verify-and-adaptive-pruning.patch
+          git apply --check ../patches/0003-zen5-avx512-nvfp4-tokblk-simd.patch
           git apply --check ../patches/combined-release.patch
           echo "OK: All patches apply cleanly to upstream commit 071a771."
