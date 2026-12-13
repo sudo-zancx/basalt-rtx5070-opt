@@ -1,6 +1,6 @@
 # Contributing & Benchmark Standards
 
-We welcome patches, hardware profiles, and benchmark reports — especially on consumer 8–24 GB GPUs and Zen 2/3/4/5 or Intel AVX2/AVX-512 CPUs.
+We welcome patches, hardware profiles, and benchmark reports, especially on consumer 8–24 GB GPUs and Zen 2/3/4/5 or Intel AVX2/AVX-512 CPUs. Feel free to open an issue or PR anytime!
 
 ## Scientific & Benchmarking Rules
 1. **Separate Track A (Exact) from Track B (Approximate):** Never mix lossy routing/pruning numbers into exact-quality benchmark tables.

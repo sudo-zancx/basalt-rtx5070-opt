@@ -3,7 +3,7 @@
 All notable changes to `basalt-rtx5070-opt` are documented here.  
 Versioning tracks upstream [`jesdga95/basalt`](https://github.com/jesdga95/basalt): `v<upstream>-opt.<release>`.
 
-## [v0.7.3-opt.1] — 2026-12-12
+## [v0.7.3-opt.1] (2026-12-12)
 
 ### Added
 - **Zen 3 / Non-VNNI AVX2 NVFP4 Fused `V4` Kernel (`0001-zen3-avx2-nvfp4-fused-v4.patch`):**

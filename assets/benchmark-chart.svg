@@ -21,7 +21,7 @@
   <rect width="920" height="430" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="32" y="40" fill="#f0f6fc" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="20" font-weight="700">Qwen4-35B-A3B-NVFP4 — 5-Run Measured Throughput (tok/s)</text>
+  <text x="32" y="40" fill="#f0f6fc" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="20" font-weight="700">Qwen4-35B-A3B-NVFP4: 5-Run Measured Throughput (tok/s)</text>
   <text x="32" y="62" fill="#8b949e" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5">RTX 5070 12 GB (250 W stock) + Ryzen 5 5600 (AVX2) + 32 GB DDR4 + PCIe 3.0 x16  |  262K x 2 streams  |  Unseen fixtures</text>
 
   <!-- Legend -->

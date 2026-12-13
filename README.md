@@ -1,6 +1,6 @@
 <div align="center">
 
-# Basalt — RTX 5070 + Zen 3/5 Optimization Release
+# Basalt: RTX 5070 + Zen 3/5 Optimization Release
 
 **Fast, exact-quality local inference for `Qwen4-35B-A3B-NVFP4` on consumer 12 GB GPUs**  
 Built cleanly on top of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`v0.7.3`, commit `071a771`)
@@ -17,14 +17,16 @@ Built cleanly on top of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) 
 
 </div>
 
+Welcome! If you're running `Qwen4-35B-A3B-NVFP4` on a 12 GB Blackwell GPU and want every drop of real throughput without trading away model quality, you're in the right place. Grab the prebuilt Windows release below, apply the clean source patches yourself, or open a benchmark issue to share numbers from your own rig.
+
 ---
 
 ## Highlights (`v0.7.3-opt.1`)
 
 - **`+35.8%` conversational / `+21.8%` prose / `+8.7%` structured** with **zero quality loss** (`10/10` experts, `0%` dropped, `262K × 2` concurrent streams) on RTX 5070 12 GB + Ryzen 5 5600 + 32 GB DDR4 + PCIe 3.0 x16.
 - **`219.9` conv / `382.3` struct / `151.5` prose tok/s** on the opt-in **Experimental Max-Speed Profile** (`--route-tail-skip 2 --exp prune_renorm=1`), passing our automated Python execution, strict JSON, and multi-step math audit.
-- **Minimal, upstream-friendly source patches:** `+338 / -23` lines across 10 files — CI-verified to apply cleanly via `git apply` onto `jesdga95/basalt@071a771`.
-- **Zen 5 / AVX-512 Ready:** AVX2 `V4` kernels are strictly guarded for non-VNNI AVX2 CPUs; Zen 5 CPUs (e.g., Ryzen 9 9900X) automatically dispatch Basalt's native 512-bit AVX-512 VNNI path while benefiting from our `T=16` verify and swap de-thrash profile ([`configs/production_exact_9900x.json`](configs/production_exact_9900x.json)).
+- **Minimal, upstream-friendly source patches:** `+338 / -23` lines across 10 files, CI-verified to apply cleanly via `git apply` onto `jesdga95/basalt@071a771`.
+- **Zen 5 / AVX-512 Ready:** AVX2 `V4` kernels are strictly guarded for non-VNNI AVX2 CPUs; Zen 5 CPUs (such as Ryzen 9 9900X) automatically dispatch Basalt's native 512-bit AVX-512 VNNI path while benefiting from our `T=16` verify and swap de-thrash profile ([`configs/production_exact_9900x.json`](configs/production_exact_9900x.json)).
 
 > **Upstream attribution:** All core engine architecture, CUDA/CPU kernels, DFlash2 drafter, and serving stack are the work of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) and its upstream contributors (see [`LICENSE`](LICENSE) and [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES)).
 
@@ -90,7 +92,7 @@ Without renormalization, dropping off-GPU tail experts shrinks MoE residual norm
 
 ## Quick Start
 
-### Option A — Use the Prebuilt Windows Release (`sm_120`, RTX 50-Series)
+### Option A: Use the Prebuilt Windows Release (`sm_120`, RTX 50-Series)
 1. Download `basalt-v0.7.3-opt.1-windows-x64-sm120.zip` from [**Releases**](../../releases/latest) and verify `SHA256SUMS.txt`.
 2. Drop `bin/basalt.exe` into your existing upstream Basalt v0.7.3 directory (keeping `serve/`, `tools/`, `data/`, `.venv/`, and CUDA 13 DLLs), or use a separate copy to preserve upstream untouched.
 3. Update model paths in [`configs/production_exact.json`](configs/production_exact.json) and launch:
@@ -99,7 +101,7 @@ Without renormalization, dropping off-GPU tail experts shrinks MoE residual norm
    .\scripts\start_maxspeed.ps1   # Experimental Max-Speed (qwen4-maxspeed + qwen4-hq)
    ```
 
-### Option B — Build Cleanly from Upstream Source
+### Option B: Build Cleanly from Upstream Source
 ```powershell
 git clone https://github.com/jesdga95/basalt.git
 cd basalt
@@ -120,8 +122,11 @@ Or run [`scripts/build_from_upstream.ps1`](scripts/build_from_upstream.ps1) (MSV
 ---
 
 ## Upstream Contributions (`jesdga95/basalt`)
-- **[PR #2479](https://github.com/jesdga95/basalt/pull/2479)** — Bitwise-exact (`std::memcmp == 0`) vectorized UE4M3 scale decode & parallel `kabs_fp4` LUT in `src/kernels/cpu/nvfp4_avx2_rows.inc` (`-32.4%` T=1 / `-39.5%` T=2 gate/up kernel latency, 24/24 unit tests passing).
-- **[Issue #2435](https://github.com/jesdga95/basalt/issues/2435#issuecomment-7658187773)** — Empirical DFlash2 norm-calibration & acceptance-rate audit (`4.92 → 6.27 tok/win`, `+27.4%`).
+- **[PR #2507](https://github.com/jesdga95/basalt/pull/2507):** Bitwise-exact (`std::memcmp == 0`) AVX-512 `TokBlk` pre-packing, hoisted sign mask, and adaptive SIMD UE4M3 scale decode in `src/kernels/cpu/nvfp4_avx512.cpp` (`-8.92%` T=1 to **`-12.09%`** T=8 gate/up latency on Ryzen 9 9900X, 46/46 unit tests passing).
+- **[PR #2479](https://github.com/jesdga95/basalt/pull/2479):** Bitwise-exact (`std::memcmp == 0`) vectorized UE4M3 scale decode & parallel `kabs_fp4` LUT in `src/kernels/cpu/nvfp4_avx2_rows.inc` (`-32.4%` T=1 / `-39.5%` T=2 gate/up kernel latency, 24/24 unit tests passing).
+- **[Issue #2435](https://github.com/jesdga95/basalt/issues/2435#issuecomment-7658187773):** Empirical DFlash2 norm-calibration & acceptance-rate audit (`4.92 → 6.27 tok/win`, `+27.4%`).
 
 ## Roadmap & Releases
-See [`CHANGELOG.md`](CHANGELOG.md) for version history (`v0.7.3-opt.1` live; `v0.7.3-opt.2` incoming with **Ryzen 9 9900X + DDR5-6000 + PCIe 5.0 x16** full 5-run decode + prefill benchmarks and official `basalt-bench --community` submission via [`benchmarks/run_9900x_community.ps1`](benchmarks/run_9900x_community.ps1)).
+See [`CHANGELOG.md`](CHANGELOG.md) for version history (`v0.7.3-opt.1` live; `v0.7.3-opt.2` coming right up with full **Ryzen 9 9900X + DDR5-6000 + PCIe 5.0 x16** benchmarks and official `basalt-bench --community` results via [`benchmarks/run_9900x_community.ps1`](benchmarks/run_9900x_community.ps1)).
+
+Got an 8–24 GB GPU and want to share numbers or test a tweak? Check out [`CONTRIBUTING.md`](CONTRIBUTING.md) or open a [Benchmark Report](../../issues/new?template=benchmark-report.yml)!
